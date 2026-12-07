@@ -1,22 +1,73 @@
 import sys
+import os
 import argparse
 import asyncio
 import time
 import logging
 import traceback
 import json
+import getpass
+import threading
 from importlib.metadata import version as package_version, PackageNotFoundError
 from datetime import datetime
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
+
+# -----------------------
+# Qt / desktop environment bootstrap
+# -----------------------
+def prepare_qt_environment():
+    """Make Qt startup resilient when LunaHR is launched by another GUI app or service.
+
+    Launchers built with Qt (or packaged applications) can leak their own Qt plugin
+    paths into child processes. Mixing those paths with PySide6's Qt installation can
+    produce the classic "platform plugin was found but could not be loaded" error.
+    Clean those inherited plugin-path overrides before importing PySide6.
+    """
+    notes = []
+
+    for name in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+        old = os.environ.pop(name, None)
+        if old:
+            notes.append(f"cleared inherited {name}={old}")
+
+    if sys.platform.startswith("linux"):
+        # Some automation launchers don't propagate XDG_RUNTIME_DIR even though the
+        # user's Wayland socket still lives in the standard systemd runtime directory.
+        if not os.environ.get("XDG_RUNTIME_DIR") and hasattr(os, "getuid"):
+            runtime_dir = Path(f"/run/user/{os.getuid()}")
+            if runtime_dir.is_dir():
+                os.environ["XDG_RUNTIME_DIR"] = str(runtime_dir)
+                notes.append(f"restored XDG_RUNTIME_DIR={runtime_dir}")
+
+        wayland_session = bool(os.environ.get("WAYLAND_DISPLAY")) or (
+            os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        )
+        requested_platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+
+        if wayland_session and requested_platform in ("", "wayland", "xcb"):
+            # Qt accepts a semicolon-separated preference list. Prefer native Wayland,
+            # but allow XWayland fallback when a launcher provides a broken environment.
+            os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
+            notes.append("QT_QPA_PLATFORM=wayland;xcb")
+        elif not requested_platform and os.environ.get("DISPLAY"):
+            os.environ["QT_QPA_PLATFORM"] = "xcb"
+            notes.append("QT_QPA_PLATFORM=xcb")
+
+    return notes
+
+
+_QT_ENV_NOTES = prepare_qt_environment()
+
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QPushButton, QLabel,
     QVBoxLayout, QHBoxLayout, QWidget, QMessageBox,
     QDialog, QFormLayout, QLineEdit, QComboBox, QDialogButtonBox,
-    QSystemTrayIcon, QMenu
+    QSystemTrayIcon, QMenu, QCheckBox
 )
 from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QDesktopServices, QIcon, QAction
 
 from bleak import BleakScanner, BleakClient
@@ -28,6 +79,13 @@ from pyqtgraph.graphicsItems.DateAxisItem import DateAxisItem
 # Pulsoid source (explicitly use the modern asyncio API; websockets 17 switched top-level aliases)
 from websockets.asyncio.client import connect as websocket_connect
 
+try:
+    from pypresence import Presence
+    from pypresence.types import StatusDisplayType
+except ImportError:
+    Presence = None
+    StatusDisplayType = None
+
 
 # -----------------------
 # Constants
@@ -38,6 +96,9 @@ PULSOID_WS_URL = "wss://dev.pulsoid.net/api/v1/data/real_time?access_token={toke
 # Reconnect / DBus churn controls
 RECONNECT_COOLDOWN_SECONDS = 15       # prevents rapid retry storms
 STREAMING_ICON_TIMEOUT_SECONDS = 5     # tray turns inactive if HR packets stop
+DISCORD_UPDATE_INTERVAL_SECONDS = 15   # pypresence/Discord RPC update cadence
+DISCORD_RETRY_INTERVAL_SECONDS = 30
+DEFAULT_DISCORD_APPLICATION_ID = "1579509463457599571"   # Public LunaHR Discord Application ID
 
 
 # -----------------------
@@ -57,6 +118,8 @@ DEFAULT_CONFIG = {
     "osc_host": "127.0.0.1",
     "osc_ports": [9000],      # list of ints
     "theme": "dark",          # "dark" or "light"
+    "discord_rpc_enabled": True,
+    "discord_application_id": DEFAULT_DISCORD_APPLICATION_ID,
 }
 
 
@@ -108,6 +171,10 @@ def load_config() -> dict:
             cfg["source"] = "polar"
         if not isinstance(cfg.get("pulsoid_token", ""), str):
             cfg["pulsoid_token"] = ""
+        cfg["discord_rpc_enabled"] = bool(cfg.get("discord_rpc_enabled", True))
+        if not isinstance(cfg.get("discord_application_id", ""), str) or not cfg.get("discord_application_id", "").strip():
+            # Migrate older configs that stored an empty development/test App ID.
+            cfg["discord_application_id"] = DEFAULT_DISCORD_APPLICATION_ID
 
         return cfg
     except Exception:
@@ -138,6 +205,9 @@ if not logger.handlers:
     logger.addHandler(handler)
 
 logger.propagate = False
+
+for _note in _QT_ENV_NOTES:
+    logger.info("Qt environment bootstrap: %s", _note)
 
 
 # -----------------------
@@ -412,6 +482,121 @@ class PulsoidWorker(QThread):
             self.status_signal.emit(f"Connection error: {e}")
 
 
+
+# -----------------------
+# Worker thread: Discord Rich Presence
+# -----------------------
+class DiscordPresenceWorker(QThread):
+    status_signal = Signal(str)
+
+    def __init__(self, application_id: str):
+        super().__init__()
+        self.application_id = application_id.strip()
+        self.running = True
+        self._lock = threading.Lock()
+        self._latest_bpm = None
+        self._source = "polar"
+        self._rpc = None
+        # Wake the worker immediately when a stream starts/stops. Routine BPM changes
+        # remain rate-limited to DISCORD_UPDATE_INTERVAL_SECONDS.
+        self._presence_event = threading.Event()
+
+    def set_heart_rate(self, bpm: int, source: str):
+        with self._lock:
+            stream_was_idle = self._latest_bpm is None
+            self._latest_bpm = int(bpm)
+            self._source = source
+        if stream_was_idle:
+            self._presence_event.set()
+
+    def clear_heart_rate(self):
+        with self._lock:
+            had_heart_rate = self._latest_bpm is not None
+            self._latest_bpm = None
+        if had_heart_rate:
+            self._presence_event.set()
+
+    def stop(self):
+        self.running = False
+        self._presence_event.set()
+
+    def _snapshot(self):
+        with self._lock:
+            return self._latest_bpm, self._source
+
+    def run(self):
+        if Presence is None:
+            logger.warning("Discord Rich Presence disabled: pypresence is not installed.")
+            self.status_signal.emit("unavailable")
+            return
+        if not self.application_id:
+            logger.info("Discord Rich Presence disabled: no Discord Application ID configured.")
+            self.status_signal.emit("unconfigured")
+            return
+
+        while self.running:
+            try:
+                self._rpc = Presence(self.application_id)
+                self._rpc.connect()
+                logger.info("Discord Rich Presence connected.")
+                self.status_signal.emit("connected")
+
+                last_payload = None
+                while self.running:
+                    bpm, source = self._snapshot()
+                    if bpm is not None:
+                        source_name = "Polar H10" if source == "polar" else "Pulsoid"
+                        payload = (bpm, source_name)
+                        if payload != last_payload:
+                            update_args = {
+                                "details": f"Heart Rate: {bpm} BPM",
+                                "state": source_name,
+                                "large_image": "lunahr",
+                                "large_text": "LunaHR",
+                            }
+                            if StatusDisplayType is not None:
+                                update_args["status_display_type"] = StatusDisplayType.DETAILS
+                            self._rpc.update(**update_args)
+                            last_payload = payload
+                            logger.info("Discord Rich Presence updated: %s BPM (%s)", bpm, source_name)
+                    elif last_payload is not None:
+                        self._rpc.clear()
+                        last_payload = None
+                        logger.info("Discord Rich Presence cleared because heart-rate streaming stopped.")
+                    # Wait for the normal Discord cadence, but wake immediately if
+                    # heart-rate streaming starts/stops. This gives a fast first presence
+                    # update without sending every individual BPM change to Discord.
+                    self._presence_event.wait(DISCORD_UPDATE_INTERVAL_SECONDS)
+                    self._presence_event.clear()
+
+            except Exception as e:
+                logger.info("Discord Rich Presence unavailable: %s", e)
+                self.status_signal.emit("disconnected")
+                self._close_rpc(clear=False)
+                for _ in range(DISCORD_RETRY_INTERVAL_SECONDS * 10):
+                    if not self.running:
+                        break
+                    time.sleep(0.1)
+            finally:
+                self._close_rpc(clear=self.running is False)
+
+    def _close_rpc(self, clear: bool):
+        rpc = self._rpc
+        self._rpc = None
+        if rpc is None:
+            return
+        if clear:
+            try:
+                rpc.clear()
+            except Exception:
+                pass
+        try:
+            rpc.close()
+        except Exception:
+            pass
+
+
+
 # -----------------------
 # Settings dialog
 # -----------------------
@@ -448,11 +633,20 @@ class SettingsDialog(QDialog):
         self.theme_combo.addItem("Light", "light")
         self.theme_combo.setCurrentIndex(0 if self.cfg.get("theme") == "dark" else 1)
 
+        self.discord_rpc_enabled = QCheckBox("Share current heart rate on Discord")
+        self.discord_rpc_enabled.setChecked(bool(self.cfg.get("discord_rpc_enabled", True)))
+
+        self.discord_application_id = QLineEdit()
+        self.discord_application_id.setText(self.cfg.get("discord_application_id", DEFAULT_DISCORD_APPLICATION_ID))
+        self.discord_application_id.setPlaceholderText("Discord Application ID")
+
         form.addRow("Data source", self.source_combo)
         form.addRow("Pulsoid token", self.pulsoid_token)
         form.addRow("OSC host", self.osc_host)
         form.addRow("OSC port", self.osc_ports)
         form.addRow("Theme", self.theme_combo)
+        form.addRow("Discord", self.discord_rpc_enabled)
+        form.addRow("Discord App ID", self.discord_application_id)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -464,11 +658,13 @@ class SettingsDialog(QDialog):
         self.setLayout(layout)
 
         self.source_combo.currentIndexChanged.connect(self._update_enabled)
+        self.discord_rpc_enabled.toggled.connect(self._update_enabled)
         self._update_enabled()
 
     def _update_enabled(self):
         src = self.source_combo.currentData()
         self.pulsoid_token.setEnabled(src == "pulsoid")
+        self.discord_application_id.setEnabled(self.discord_rpc_enabled.isChecked())
 
     def get_config(self) -> dict:
         cfg = dict(self.cfg)
@@ -485,6 +681,8 @@ class SettingsDialog(QDialog):
         cfg["osc_ports"] = ports if ports else [9000]
 
         cfg["theme"] = self.theme_combo.currentData()
+        cfg["discord_rpc_enabled"] = self.discord_rpc_enabled.isChecked()
+        cfg["discord_application_id"] = self.discord_application_id.text().strip()
         return cfg
 
 
@@ -511,6 +709,9 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.current_source = self.cfg.get("source", "polar")
 
+        # Discord Rich Presence runs independently from BLE/WebSocket I/O.
+        self.discord_worker = None
+
         # HR / watchdog state
         self.last_hr_time = None
         self.last_hr_value = None
@@ -523,6 +724,8 @@ class MainWindow(QMainWindow):
 
         # reconnect cooldown bookkeeping
         self.last_reconnect_attempt_at = None
+
+        self._start_discord_presence()
 
         # Polar discovery metadata. We deliberately do not run extra scans while connected;
         # concurrent discovery was a likely source of BlueZ/D-Bus churn.
@@ -626,6 +829,36 @@ class MainWindow(QMainWindow):
         self._refresh_tray_state()
 
     # ---------------------------
+    # Discord Rich Presence
+    # ---------------------------
+    def _start_discord_presence(self):
+        self._stop_discord_presence()
+        if not self.cfg.get("discord_rpc_enabled", True):
+            logger.info("Discord Rich Presence disabled in settings.")
+            return
+        application_id = self.cfg.get("discord_application_id", "").strip()
+        if not application_id:
+            logger.info("Discord Rich Presence enabled but no Application ID is configured.")
+            return
+        self.discord_worker = DiscordPresenceWorker(application_id)
+        self.discord_worker.status_signal.connect(self._on_discord_status)
+        if self.last_hr_value is not None:
+            self.discord_worker.set_heart_rate(self.last_hr_value, self.current_source)
+        self.discord_worker.start()
+
+    def _stop_discord_presence(self):
+        worker = getattr(self, "discord_worker", None)
+        if worker is None:
+            return
+        worker.stop()
+        if not worker.wait(3000):
+            logger.warning("Discord Rich Presence worker did not stop within 3 seconds.")
+        self.discord_worker = None
+
+    def _on_discord_status(self, status: str):
+        logger.info("Discord Rich Presence status: %s", status)
+
+    # ---------------------------
     # Tray
     # ---------------------------
     def _setup_tray(self):
@@ -666,12 +899,9 @@ class MainWindow(QMainWindow):
 
     def toggle_window_visibility(self):
         if self.isVisible():
-            self.hide()
+            self.hide_to_tray()
         else:
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
-        self._update_tray_menu_text()
+            self.show_window()
 
     def _update_tray_menu_text(self):
         if self.tray_show_hide_action is not None:
@@ -706,6 +936,49 @@ class MainWindow(QMainWindow):
 
         self._update_tray_menu_text()
 
+    def show_window(self):
+        if self.isVisible() and not self.isMinimized():
+            self.raise_()
+            self.activateWindow()
+            return
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._update_tray_menu_text()
+
+    def hide_to_tray(self):
+        if self.tray_icon is not None:
+            self.hide()
+        else:
+            # Keep --minimized useful on desktops without a tray implementation.
+            self.showMinimized()
+        self._update_tray_menu_text()
+
+    def request_connect(self):
+        # Idempotent command semantics for automation: already connected/connecting is success.
+        if self._is_streaming():
+            logger.info("Connect command ignored: LunaHR is already streaming.")
+            return
+        if self.reconnecting or self._reconnect_scheduled:
+            logger.info("Connect command ignored: reconnect is already in progress.")
+            return
+        if self.worker is not None and not self.connect_btn.isEnabled():
+            logger.info("Connect command ignored: connection attempt is already in progress.")
+            return
+        self.on_connect_clicked()
+
+    def apply_commands(self, commands):
+        for command in commands:
+            if command == "connect":
+                self.request_connect()
+            elif command == "minimized":
+                self.hide_to_tray()
+            elif command == "show":
+                self.show_window()
+            elif command == "quit":
+                self.quit_application()
+                break
+
     def quit_application(self):
         logger.info("Quit requested from tray.")
         self.shutdown()
@@ -721,6 +994,7 @@ class MainWindow(QMainWindow):
             if timer is not None:
                 timer.stop()
         self.stop_worker()
+        self._stop_discord_presence()
         if self.tray_icon is not None:
             self.tray_icon.hide()
 
@@ -752,6 +1026,7 @@ class MainWindow(QMainWindow):
 
             self._build_osc_clients()
             self.current_source = self.cfg.get("source", "polar")
+            self._start_discord_presence()
 
             self.status_label.setText(f"Status: Settings saved (source: {self.current_source}).")
             logger.info(f"Settings saved. Source: {self.current_source}")
@@ -971,6 +1246,8 @@ class MainWindow(QMainWindow):
 
         self.update_live_view()
         self.send_heart_rate_osc(bpm)
+        if self.discord_worker is not None:
+            self.discord_worker.set_heart_rate(bpm, self.current_source)
         self._refresh_tray_state()
 
     # ---------------------------
@@ -1020,12 +1297,16 @@ class MainWindow(QMainWindow):
                 return
 
             self.last_hr_time = None
+            if self.discord_worker is not None:
+                self.discord_worker.clear_heart_rate()
             self._refresh_tray_state()
             logger.warning("Connection error reported; initiating reconnect.")
             self.reconnect()
             return
 
         if ("error" in lower or "not found" in lower or "failed" in lower) and not self.reconnecting:
+            if self.discord_worker is not None:
+                self.discord_worker.clear_heart_rate()
             QMessageBox.warning(self, "Source", text)
             self._set_connect_button("Connect", True)
 
@@ -1123,7 +1404,7 @@ class MainWindow(QMainWindow):
 
 def log_runtime_versions():
     logger.info("Python %s", sys.version.split()[0])
-    for package in ("bleak", "dbus-fast", "PySide6", "pyqtgraph", "python-osc", "websockets"):
+    for package in ("bleak", "dbus-fast", "PySide6", "pyqtgraph", "python-osc", "websockets", "pypresence"):
         try:
             logger.info("Dependency %s=%s", package, package_version(package))
         except PackageNotFoundError:
@@ -1135,42 +1416,149 @@ def parse_args(argv):
     parser.add_argument(
         "--connect",
         action="store_true",
-        help="Automatically start the configured heart-rate connection after launch.",
+        help="Ensure the configured heart-rate connection is active.",
     )
     parser.add_argument(
         "--minimized", "--tray",
         dest="minimized",
         action="store_true",
-        help="Start hidden in the system tray. --tray is an alias for --minimized.",
+        help="Ensure LunaHR is hidden in the system tray. --tray is an alias.",
+    )
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="Ensure the LunaHR window is visible.",
+    )
+    parser.add_argument(
+        "--quit",
+        action="store_true",
+        help="Ask an already-running LunaHR instance to exit.",
     )
     return parser.parse_known_args(argv)
 
 
+def command_sequence(argv):
+    """Preserve CLI order so contradictory visibility flags use last-one-wins semantics."""
+    commands = []
+    for arg in argv:
+        if arg == "--connect":
+            commands.append("connect")
+        elif arg in ("--minimized", "--tray"):
+            commands.append("minimized")
+        elif arg == "--show":
+            commands.append("show")
+        elif arg == "--quit":
+            commands.append("quit")
+    return commands
+
+
+def instance_server_name():
+    user = getpass.getuser() or "user"
+    safe_user = "".join(c if c.isalnum() or c in "-_" else "_" for c in user)
+    return f"lunahr-{safe_user}"
+
+
+def forward_to_existing_instance(commands) -> bool:
+    socket = QLocalSocket()
+    socket.connectToServer(instance_server_name())
+    if not socket.waitForConnected(250):
+        return False
+
+    payload = json.dumps({"commands": commands or ["show"]}).encode("utf-8") + b"\n"
+    socket.write(payload)
+    socket.flush()
+    socket.waitForBytesWritten(1000)
+    socket.disconnectFromServer()
+    logger.info("Forwarded commands to existing LunaHR instance: %s", commands or ["show"])
+    return True
+
+
+class InstanceCommandServer(QLocalServer):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.newConnection.connect(self._on_new_connection)
+
+    def start(self):
+        name = instance_server_name()
+        if self.listen(name):
+            logger.info("Single-instance command server listening as %s", name)
+            return True
+        QLocalServer.removeServer(name)
+        if self.listen(name):
+            logger.info("Removed stale single-instance socket and listening as %s", name)
+            return True
+        logger.error("Unable to start single-instance command server: %s", self.errorString())
+        return False
+
+    def _on_new_connection(self):
+        while self.hasPendingConnections():
+            socket = self.nextPendingConnection()
+            socket.readyRead.connect(lambda s=socket: self._read_commands(s))
+            if socket.bytesAvailable():
+                self._read_commands(socket)
+
+    def _read_commands(self, socket):
+        raw = bytes(socket.readAll()).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return
+        try:
+            payload = json.loads(raw)
+            commands = payload.get("commands", [])
+        except Exception:
+            logger.warning("Ignoring malformed single-instance command payload: %r", raw)
+            return
+        logger.info("Received commands from secondary LunaHR invocation: %s", commands)
+        self.window.apply_commands(commands)
+
+
 def main():
-    args, qt_args = parse_args(sys.argv[1:])
+    raw_argv = sys.argv[1:]
+    args, qt_args = parse_args(raw_argv)
+    commands = command_sequence(raw_argv)
     log_runtime_versions()
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setQuitOnLastWindowClosed(False)
 
+    # --quit with no running instance should simply succeed without launching a GUI.
+    if args.quit and not commands[:-1]:
+        if forward_to_existing_instance(commands):
+            return 0
+        logger.info("--quit requested but LunaHR is not running; nothing to do.")
+        return 0
+
+    if forward_to_existing_instance(commands):
+        return 0
+
     win = MainWindow()
     app.aboutToQuit.connect(win.shutdown)
 
-    if args.minimized and win.tray_icon is not None:
-        win.hide()
-        win._update_tray_menu_text()
+    server = InstanceCommandServer(win)
+    server.start()
+    win._instance_server = server
+
+    # Normal startup shows the UI unless the requested final visibility state is minimized.
+    visibility = "show"
+    for command in commands:
+        if command == "minimized":
+            visibility = "minimized"
+        elif command == "show":
+            visibility = "show"
+
+    if visibility == "minimized":
+        win.hide_to_tray()
         logger.info("Started minimized to system tray.")
     else:
-        if args.minimized and win.tray_icon is None:
-            logger.warning("--minimized requested but no system tray is available; showing window instead.")
-        win.show()
+        win.show_window()
 
-    if args.connect:
-        logger.info("--connect requested; scheduling automatic connection.")
-        QTimer.singleShot(250, win.on_connect_clicked)
+    # Apply state-changing commands after construction. Visibility was already applied above.
+    startup_commands = [c for c in commands if c not in ("show", "minimized")]
+    if startup_commands:
+        QTimer.singleShot(250, lambda: win.apply_commands(startup_commands))
 
-    sys.exit(app.exec())
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
