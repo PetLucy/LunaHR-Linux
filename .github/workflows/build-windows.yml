@@ -35,6 +35,11 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller pillow
 
+      - name: Run regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tests/test_osc_input.py lunahr.py
+
       - name: Build Windows executable
         shell: pwsh
         run: |

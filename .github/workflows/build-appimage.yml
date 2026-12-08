@@ -33,6 +33,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip install pyinstaller
+      
+      - name: Run regression tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tests/test_osc_input.py lunahr.py
 
       - name: Build standalone LunaHR binary
         run: |
