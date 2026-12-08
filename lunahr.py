@@ -8,6 +8,8 @@ import traceback
 import json
 import getpass
 import threading
+import socket
+import ipaddress
 from importlib.metadata import version as package_version, PackageNotFoundError
 from datetime import datetime
 from pathlib import Path
@@ -64,14 +66,16 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QPushButton, QLabel,
     QVBoxLayout, QHBoxLayout, QWidget, QMessageBox,
     QDialog, QFormLayout, QLineEdit, QComboBox, QDialogButtonBox,
-    QSystemTrayIcon, QMenu, QCheckBox
+    QSystemTrayIcon, QMenu, QCheckBox, QSpinBox
 )
-from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
+from PySide6.QtCore import QThread, Signal, Slot, Qt, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QDesktopServices, QIcon, QAction
 
 from bleak import BleakScanner, BleakClient
 from pythonosc.udp_client import SimpleUDPClient
+from pythonosc.osc_packet import OscPacket
+from pythonosc.osc_bundle import OscBundle
 
 import pyqtgraph as pg
 from pyqtgraph.graphicsItems.DateAxisItem import DateAxisItem
@@ -98,6 +102,16 @@ RECONNECT_COOLDOWN_SECONDS = 15       # prevents rapid retry storms
 STREAMING_ICON_TIMEOUT_SECONDS = 5     # tray turns inactive if HR packets stop
 DISCORD_UPDATE_INTERVAL_SECONDS = 15   # pypresence/Discord RPC update cadence
 DISCORD_RETRY_INTERVAL_SECONDS = 30
+OSC_INPUT_TIMEOUT_SECONDS = 15
+OSC_INPUT_DEFAULT_PORT = 9011
+OSC_INPUT_HR_PATH = "/avatar/parameters/HR"
+OSC_INPUT_CONNECTED_PATH = "/avatar/parameters/isHRConnected"
+OSC_INPUT_EXTRA_PATHS = ("/avatar/parameters/HeartBeatToggle", "/avatar/parameters/isHRBeat")
+NATIVE_HR_OSC_PATHS = frozenset({
+    "/avatar/parameters/hr/ones_hr", "/avatar/parameters/hr/tens_hr",
+    "/avatar/parameters/hr/hundreds_hr", "/avatar/parameters/hr/heart_rate",
+})
+SOURCE_NAMES = {"polar": "Polar H10", "pulsoid": "Pulsoid", "osc_input": "OSC Input / Relay"}
 DEFAULT_DISCORD_APPLICATION_ID = "1579509463457599571"   # Public LunaHR Discord Application ID
 
 
@@ -113,10 +127,17 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "lunahr.log"
 
 DEFAULT_CONFIG = {
-    "source": "polar",        # "polar" or "pulsoid"
+    "source": "polar",        # "polar", "pulsoid", or "osc_input"
     "pulsoid_token": "",
     "osc_host": "127.0.0.1",
     "osc_ports": [9000],      # list of ints
+    "osc_input_host": "0.0.0.0",  # IPv4 listener; LAN enabled only when this source starts
+    "osc_input_port": OSC_INPUT_DEFAULT_PORT,
+    "osc_input_sender": "",     # optional allowed phone IP; otherwise pin first valid sender
+    "osc_input_hr_path": OSC_INPUT_HR_PATH,
+    "osc_input_connected_path": OSC_INPUT_CONNECTED_PATH,
+    "osc_input_extra_paths": list(OSC_INPUT_EXTRA_PATHS),
+    "osc_input_relay": True,
     "theme": "dark",          # "dark" or "light"
     "discord_rpc_enabled": True,
     "discord_application_id": DEFAULT_DISCORD_APPLICATION_ID,
@@ -148,6 +169,59 @@ def resource_path(filename: str) -> Path:
     return candidates[0] if candidates else Path(filename)
 
 
+def valid_osc_path(path: str) -> bool:
+    """Exact OSC address, not an address pattern."""
+    return (isinstance(path, str) and path.startswith("/") and len(path) > 1
+            and not any(c.isspace() or c in "*?[]{},#\x00" for c in path))
+
+
+def parse_output_ports(value):
+    if isinstance(value, str):
+        value = [part.strip() for part in value.split(",")]
+    elif type(value) is int:
+        value = [value]
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("Enter one or more OSC output ports (1–65535), separated by commas.")
+    ports = []
+    for part in value:
+        if type(part) is not int and not (isinstance(part, str) and part.isascii() and part.isdigit()):
+            raise ValueError("OSC output ports must be whole numbers from 1 to 65535.")
+        port = int(part)
+        if not 1 <= port <= 65535:
+            raise ValueError("OSC output ports must be between 1 and 65535.")
+        if port not in ports:
+            ports.append(port)
+    return ports
+
+
+def validate_osc_input_config(cfg):
+    """Reject invalid IPv4 settings and feedback-prone input/output port overlap."""
+    try:
+        bind_ip = ipaddress.IPv4Address(cfg["osc_input_host"])
+        sender_text = cfg.get("osc_input_sender", "")
+        sender_ip = ipaddress.IPv4Address(sender_text) if sender_text else None
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ValueError("OSC listen address and optional sender must be IPv4 addresses.") from exc
+    if bind_ip.is_multicast or str(bind_ip) == "255.255.255.255":
+        raise ValueError("OSC listen address must be a local IPv4 address or 0.0.0.0.")
+    if sender_ip is not None and (sender_ip.is_unspecified or sender_ip.is_multicast or str(sender_ip) == "255.255.255.255"):
+        raise ValueError("Allowed sender must be a specific IPv4 address (such as your phone's IP).")
+    port = cfg.get("osc_input_port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("OSC listen port must be between 1 and 65535.")
+    if port in parse_output_ports(cfg.get("osc_ports", [9000])):
+        raise ValueError("OSC listen and output ports must be different to prevent feedback loops.")
+    hr_path = cfg.get("osc_input_hr_path")
+    connected_path = cfg.get("osc_input_connected_path", "")
+    if not valid_osc_path(hr_path):
+        raise ValueError("Enter an exact OSC heart-rate address starting with /.")
+    if connected_path and (not valid_osc_path(connected_path) or connected_path == hr_path or connected_path in NATIVE_HR_OSC_PATHS):
+        raise ValueError("The optional connection-status address must be an exact OSC address different from heart-rate output addresses.")
+    extra = cfg.get("osc_input_extra_paths", [])
+    if not isinstance(extra, (list, tuple)) or any(not valid_osc_path(path) for path in extra):
+        raise ValueError("Extra relay addresses must be exact OSC addresses separated by commas.")
+
+
 def load_config() -> dict:
     if not CONFIG_FILE.exists():
         save_config(DEFAULT_CONFIG)
@@ -158,16 +232,27 @@ def load_config() -> dict:
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data or {})
 
-        ports = cfg.get("osc_ports", [9000])
-        if isinstance(ports, int):
-            ports = [ports]
-        if isinstance(ports, str):
-            ports = [int(p.strip()) for p in ports.split(",") if p.strip().isdigit()]
-        cfg["osc_ports"] = ports if ports else [9000]
+        try:
+            cfg["osc_ports"] = parse_output_ports(cfg.get("osc_ports", [9000]))
+        except ValueError:
+            cfg["osc_ports"] = [9000]
+        for key in ("osc_host", "osc_input_host", "osc_input_sender", "osc_input_hr_path", "osc_input_connected_path"):
+            if not isinstance(cfg.get(key), str):
+                cfg[key] = DEFAULT_CONFIG[key]
+            cfg[key] = cfg[key].strip()
+        cfg["osc_host"] = cfg["osc_host"] or "127.0.0.1"
+        cfg["osc_input_host"] = cfg["osc_input_host"] or "0.0.0.0"
+        if type(cfg.get("osc_input_port")) is not int or not 1 <= cfg["osc_input_port"] <= 65535:
+            cfg["osc_input_port"] = OSC_INPUT_DEFAULT_PORT
+        if not valid_osc_path(cfg["osc_input_hr_path"]):
+            cfg["osc_input_hr_path"] = OSC_INPUT_HR_PATH
+        if not isinstance(cfg.get("osc_input_extra_paths"), list) or any(not valid_osc_path(path) for path in cfg["osc_input_extra_paths"]):
+            cfg["osc_input_extra_paths"] = list(OSC_INPUT_EXTRA_PATHS)
+        cfg["osc_input_relay"] = bool(cfg.get("osc_input_relay", True))
 
         if cfg.get("theme") not in ("dark", "light"):
             cfg["theme"] = "dark"
-        if cfg.get("source") not in ("polar", "pulsoid"):
+        if cfg.get("source") not in SOURCE_NAMES:
             cfg["source"] = "polar"
         if not isinstance(cfg.get("pulsoid_token", ""), str):
             cfg["pulsoid_token"] = ""
@@ -269,14 +354,22 @@ class PolarWorker(QThread):
         self.running = True
 
     def run(self):
+        if not self.running:
+            return
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.task = self.loop.create_task(self.run_ble())
+        if not self.running:
+            self.task.cancel()
         try:
             self.loop.run_until_complete(self.task)
         except asyncio.CancelledError:
             # Expected when the GUI stops/restarts the worker.
             logger.info("Polar worker task cancelled.")
+        except Exception as exc:
+            if self.running:
+                logger.exception("Polar worker error.")
+                self.status_signal.emit(f"Connection error: {exc}")
         finally:
             try:
                 pending = asyncio.all_tasks(loop=self.loop)
@@ -404,9 +497,13 @@ class PulsoidWorker(QThread):
         self.token = token.strip()
 
     def run(self):
+        if not self.running:
+            return
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.task = self.loop.create_task(self.run_ws())
+        if not self.running:
+            self.task.cancel()
         try:
             self.loop.run_until_complete(self.task)
         except asyncio.CancelledError:
@@ -484,6 +581,145 @@ class PulsoidWorker(QThread):
 
 
 # -----------------------
+# Worker thread: OSC input / relay (UDP)
+# -----------------------
+def decode_osc_input(data: bytes, hr_path: str, connected_path: str, extra_paths):
+    """Return validated events and relay objects. Never relay unlisted addresses.
+
+    The default paths match HeartOSC. Pure allowed bundles are kept intact; mixed
+    bundles are filtered down to their allowed messages. Native LunaHR addresses
+    are generated from BPM instead, avoiding duplicate output.
+    """
+    if not data or len(data) > 16384:
+        return [], [], False
+    try:
+        messages = [timed.message for timed in OscPacket(data).messages]
+        if not messages or len(messages) > 128:
+            return [], [], False
+        events = []
+        relay = []
+        accepted = False
+        extra = set(extra_paths)
+        for message in messages:
+            address = message.address
+            args = message.params
+            if address == hr_path:
+                # Integer BPM, or an integral OSC float. bool, NaN, negative and
+                # implausible readings must not contaminate the graph or Discord.
+                if len(args) != 1 or type(args[0]) not in (int, float):
+                    continue
+                value = args[0]
+                if not 0 <= value <= 300 or int(value) != value:
+                    continue
+                events.append(("hr", int(value)) if value else ("disconnected", None))
+            elif connected_path and address == connected_path:
+                if len(args) != 1 or not (type(args[0]) is bool or (type(args[0]) is int and args[0] in (0, 1))):
+                    continue
+                events.append(("connected" if args[0] else "disconnected", None))
+            elif address not in extra:
+                continue
+            accepted = True
+            if address not in NATIVE_HR_OSC_PATHS:
+                relay.append(message)
+        if relay and len(relay) == len(messages) and OscBundle.dgram_is_bundle(data):
+            relay = [OscBundle(data)]
+        return events, relay, accepted
+    except Exception:
+        # A UDP listener sees arbitrary bytes. A malformed OSC datagram must not
+        # stop the worker (or fill the rotating log with remote-controlled spam).
+        return [], [], False
+
+
+class OscInputWorker(QThread):
+    heart_rate_signal = Signal(int)
+    status_signal = Signal(str)
+    relay_signal = Signal(object)
+    stream_lost_signal = Signal(str)
+
+    def __init__(self, cfg, timeout_seconds=OSC_INPUT_TIMEOUT_SECONDS):
+        super().__init__()
+        self.host = cfg["osc_input_host"]
+        self.port = cfg["osc_input_port"]
+        self.allowed_sender = cfg.get("osc_input_sender", "")
+        self.hr_path = cfg["osc_input_hr_path"]
+        self.connected_path = cfg.get("osc_input_connected_path", "")
+        self.extra_paths = tuple(cfg.get("osc_input_extra_paths", []))
+        self.timeout_seconds = timeout_seconds
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+
+    def run(self):
+        if self._stop_event.is_set():
+            return
+        pinned_sender = None
+        last_valid = None
+        streaming = False
+        announced_connected = False
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+                # No SO_REUSEADDR: an existing listener is an error, not a second
+                # consumer. Windows also offers explicit exclusive binding.
+                if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                listener.bind((self.host, self.port))
+                listener.settimeout(0.25)
+                self.status_signal.emit(f"Listening for OSC on {self.host}:{self.port} (waiting for HR)")
+                while not self._stop_event.is_set():
+                    # Only valid BPM refreshes a live stream. Heartbeat toggles or
+                    # unrelated LAN traffic cannot keep a dead stream alive.
+                    if last_valid is not None and time.monotonic() - last_valid >= self.timeout_seconds:
+                        if streaming or announced_connected:
+                            streaming = False
+                            announced_connected = False
+                            self.stream_lost_signal.emit("No OSC heart rate received; waiting for sender")
+                        pinned_sender = None
+                        last_valid = None
+                    try:
+                        data, peer = listener.recvfrom(65535)
+                    except socket.timeout:
+                        continue
+                    if self._stop_event.is_set():
+                        break
+                    sender = peer[0]
+                    if self.allowed_sender and sender != self.allowed_sender:
+                        continue
+                    if pinned_sender and sender != pinned_sender:
+                        continue
+                    events, relay, accepted = decode_osc_input(
+                        data, self.hr_path, self.connected_path, self.extra_paths)
+                    if not accepted:
+                        continue
+                    if pinned_sender is None:
+                        pinned_sender = sender
+                        last_valid = time.monotonic()
+                    for packet in relay:
+                        self.relay_signal.emit(packet)
+                    for kind, bpm in events:
+                        if kind == "hr":
+                            last_valid = time.monotonic()
+                            if not streaming:
+                                streaming = True
+                                self.status_signal.emit(f"Connected. Receiving OSC from {sender}")
+                            self.heart_rate_signal.emit(bpm)
+                        elif kind == "connected":
+                            announced_connected = True
+                        elif streaming or announced_connected:
+                            streaming = False
+                            announced_connected = False
+                            self.stream_lost_signal.emit("OSC sender disconnected; waiting for HR")
+                    # Explicit disconnect keeps the socket listening; the sender
+                    # pin expires naturally if no further HR arrives.
+        except OSError as exc:
+            if not self._stop_event.is_set():
+                logger.error("OSC listener error on %s:%s: %s", self.host, self.port, exc)
+                self.status_signal.emit(f"OSC listener error on {self.host}:{self.port}: {exc}")
+        finally:
+            logger.info("OSC listener stopped (%s:%s).", self.host, self.port)
+
+
+# -----------------------
 # Worker thread: Discord Rich Presence
 # -----------------------
 class DiscordPresenceWorker(QThread):
@@ -545,7 +781,7 @@ class DiscordPresenceWorker(QThread):
                 while self.running:
                     bpm, source = self._snapshot()
                     if bpm is not None:
-                        source_name = "Polar H10" if source == "polar" else "Pulsoid"
+                        source_name = SOURCE_NAMES.get(source, source)
                         payload = (bpm, source_name)
                         if payload != last_payload:
                             update_args = {
@@ -612,7 +848,8 @@ class SettingsDialog(QDialog):
         self.source_combo = QComboBox()
         self.source_combo.addItem("Polar H10 (BLE)", "polar")
         self.source_combo.addItem("Pulsoid (WebSocket)", "pulsoid")
-        self.source_combo.setCurrentIndex(0 if self.cfg.get("source") == "polar" else 1)
+        self.source_combo.addItem("OSC Input / Relay (HeartOSC, etc.)", "osc_input")
+        self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(self.cfg.get("source"))))
 
         self.pulsoid_token = QLineEdit()
         self.pulsoid_token.setPlaceholderText("Pulsoid access token (data:heart_rate:read)")
@@ -628,6 +865,27 @@ class SettingsDialog(QDialog):
         self.osc_ports.setText(ports_str)
         self.osc_ports.setPlaceholderText("9000  (or 9000,9001,9002)")
 
+        self.osc_input_host = QLineEdit(self.cfg.get("osc_input_host", "0.0.0.0"))
+        self.osc_input_host.setToolTip("0.0.0.0 listens on all IPv4 interfaces; 127.0.0.1 is local-only.")
+        self.osc_input_port = QSpinBox()
+        self.osc_input_port.setRange(1, 65535)
+        self.osc_input_port.setValue(self.cfg.get("osc_input_port", OSC_INPUT_DEFAULT_PORT))
+        self.osc_input_sender = QLineEdit(self.cfg.get("osc_input_sender", ""))
+        self.osc_input_sender.setPlaceholderText("Optional: phone IP (e.g. 192.168.1.20)")
+        self.osc_input_sender.setToolTip("Restrict input to this IPv4 address; blank accepts the first valid sender until timeout.")
+        self.osc_input_hr_path = QLineEdit(self.cfg.get("osc_input_hr_path", OSC_INPUT_HR_PATH))
+        self.osc_input_connected_path = QLineEdit(self.cfg.get("osc_input_connected_path", OSC_INPUT_CONNECTED_PATH))
+        self.osc_input_connected_path.setPlaceholderText("Optional connection-status address")
+        self.osc_input_extra_paths = QLineEdit(", ".join(self.cfg.get("osc_input_extra_paths", OSC_INPUT_EXTRA_PATHS)))
+        self.osc_input_extra_paths.setToolTip("Comma-separated exact addresses to relay in addition to HR and connection status.")
+        self.osc_input_relay = QCheckBox("Relay incoming heart-rate OSC to output")
+        self.osc_input_relay.setChecked(self.cfg.get("osc_input_relay", True))
+        self.osc_input_hint = QLabel("Point the phone at this computer's LAN IP and the listen port. "
+                                     "Use a different port for VRChat output (normally 9000). "
+                                     "Allow inbound UDP on trusted networks only.")
+        self.osc_input_hint.setWordWrap(True)
+        self.osc_input_hint.setMaximumWidth(430)
+
         self.theme_combo = QComboBox()
         self.theme_combo.addItem("Dark", "dark")
         self.theme_combo.addItem("Light", "light")
@@ -642,14 +900,23 @@ class SettingsDialog(QDialog):
 
         form.addRow("Data source", self.source_combo)
         form.addRow("Pulsoid token", self.pulsoid_token)
-        form.addRow("OSC host", self.osc_host)
-        form.addRow("OSC port", self.osc_ports)
+        form.addRow("OSC output host", self.osc_host)
+        form.addRow("OSC output port(s)", self.osc_ports)
+        form.addRow("OSC listen address", self.osc_input_host)
+        form.addRow("OSC listen port", self.osc_input_port)
+        form.addRow("Allowed sender IP", self.osc_input_sender)
+        form.addRow("Heart-rate address", self.osc_input_hr_path)
+        form.addRow("Connected address", self.osc_input_connected_path)
+        form.addRow("Extra relay addresses", self.osc_input_extra_paths)
+        form.addRow("Relay", self.osc_input_relay)
+        form.addRow(self.osc_input_hint)
+        self._form = form
         form.addRow("Theme", self.theme_combo)
         form.addRow("Discord", self.discord_rpc_enabled)
         form.addRow("Discord App ID", self.discord_application_id)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout()
@@ -664,7 +931,22 @@ class SettingsDialog(QDialog):
     def _update_enabled(self):
         src = self.source_combo.currentData()
         self.pulsoid_token.setEnabled(src == "pulsoid")
+        for widget in (self.osc_input_host, self.osc_input_port, self.osc_input_sender,
+                       self.osc_input_hr_path, self.osc_input_connected_path,
+                       self.osc_input_extra_paths, self.osc_input_relay, self.osc_input_hint):
+            self._form.setRowVisible(widget, src == "osc_input")
         self.discord_application_id.setEnabled(self.discord_rpc_enabled.isChecked())
+        self.adjustSize()
+
+    def _validate_and_accept(self):
+        try:
+            cfg = self.get_config()
+            if cfg["source"] == "osc_input":
+                validate_osc_input_config(cfg)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid settings", str(exc))
+            return
+        self.accept()
 
     def get_config(self) -> dict:
         cfg = dict(self.cfg)
@@ -672,17 +954,19 @@ class SettingsDialog(QDialog):
         cfg["pulsoid_token"] = self.pulsoid_token.text().strip()
         cfg["osc_host"] = self.osc_host.text().strip() or "127.0.0.1"
 
-        ports_text = self.osc_ports.text().strip()
-        ports = []
-        for part in ports_text.split(","):
-            part = part.strip()
-            if part.isdigit():
-                ports.append(int(part))
-        cfg["osc_ports"] = ports if ports else [9000]
+        cfg["osc_ports"] = parse_output_ports(self.osc_ports.text().strip() or "9000")
+        cfg["osc_input_host"] = self.osc_input_host.text().strip() or "0.0.0.0"
+        cfg["osc_input_port"] = self.osc_input_port.value()
+        cfg["osc_input_sender"] = self.osc_input_sender.text().strip()
+        cfg["osc_input_hr_path"] = self.osc_input_hr_path.text().strip()
+        cfg["osc_input_connected_path"] = self.osc_input_connected_path.text().strip()
+        cfg["osc_input_extra_paths"] = list(dict.fromkeys(
+            path.strip() for path in self.osc_input_extra_paths.text().split(",") if path.strip()))
+        cfg["osc_input_relay"] = self.osc_input_relay.isChecked()
 
         cfg["theme"] = self.theme_combo.currentData()
         cfg["discord_rpc_enabled"] = self.discord_rpc_enabled.isChecked()
-        cfg["discord_application_id"] = self.discord_application_id.text().strip()
+        cfg["discord_application_id"] = self.discord_application_id.text().strip() or DEFAULT_DISCORD_APPLICATION_ID
         return cfg
 
 
@@ -718,6 +1002,8 @@ class MainWindow(QMainWindow):
         self.reconnect_timeout = 30
         self.reconnecting = False
         self._reconnect_scheduled = False
+        self._reconnect_generation = 0
+        self._shutdown_started = False
         self.reconnect_delay_seconds = 5
         self.reconnect_max_seconds = 180
         self.reconnect_started_at = None
@@ -842,7 +1128,7 @@ class MainWindow(QMainWindow):
             return
         self.discord_worker = DiscordPresenceWorker(application_id)
         self.discord_worker.status_signal.connect(self._on_discord_status)
-        if self.last_hr_value is not None:
+        if self.last_hr_time is not None and self.last_hr_value is not None:
             self.discord_worker.set_heart_rate(self.last_hr_value, self.current_source)
         self.discord_worker.start()
 
@@ -855,6 +1141,7 @@ class MainWindow(QMainWindow):
             logger.warning("Discord Rich Presence worker did not stop within 3 seconds.")
         self.discord_worker = None
 
+    @Slot(str)
     def _on_discord_status(self, status: str):
         logger.info("Discord Rich Presence status: %s", status)
 
@@ -931,8 +1218,13 @@ class MainWindow(QMainWindow):
         self.tray_icon.setToolTip(tooltip)
 
         if self.tray_connect_action is not None:
-            self.tray_connect_action.setEnabled(not streaming)
-            self.tray_connect_action.setText("Reconnect" if self.worker else "Connect")
+            if self.current_source == "osc_input":
+                listening = isinstance(self.worker, OscInputWorker) and self.worker.isRunning()
+                self.tray_connect_action.setEnabled(True)
+                self.tray_connect_action.setText("Stop listening" if listening else "Start listening")
+            else:
+                self.tray_connect_action.setEnabled(not streaming)
+                self.tray_connect_action.setText("Reconnect" if self.worker else "Connect")
 
         self._update_tray_menu_text()
 
@@ -955,6 +1247,10 @@ class MainWindow(QMainWindow):
         self._update_tray_menu_text()
 
     def request_connect(self):
+        # A waiting OSC receiver is already connected in the automation sense.
+        if isinstance(self.worker, OscInputWorker) and self.worker.isRunning():
+            logger.info("Connect command ignored: OSC receiver is already listening.")
+            return
         # Idempotent command semantics for automation: already connected/connecting is success.
         if self._is_streaming():
             logger.info("Connect command ignored: LunaHR is already streaming.")
@@ -989,12 +1285,16 @@ class MainWindow(QMainWindow):
             return
         self._shutdown_started = True
         logger.info("LunaHR shutting down.")
+        self._reset_reconnect_state()
         for timer_name in ("watchdog", "heartbeat_timer", "snapback_timer", "tray_state_timer"):
             timer = getattr(self, timer_name, None)
             if timer is not None:
                 timer.stop()
         self.stop_worker()
         self._stop_discord_presence()
+        for client in self.osc_clients:
+            client.close()
+        self.osc_clients = []
         if self.tray_icon is not None:
             self.tray_icon.hide()
 
@@ -1007,33 +1307,101 @@ class MainWindow(QMainWindow):
     # ---------------------------
     # Config / Settings
     # ---------------------------
+    def _make_osc_clients(self, cfg):
+        clients = []
+        try:
+            for port in parse_output_ports(cfg.get("osc_ports", [9000])):
+                clients.append(SimpleUDPClient(cfg.get("osc_host", "127.0.0.1"), port))
+        except Exception:
+            for client in clients:
+                client.close()
+            raise
+        return clients
+
+    def _replace_osc_clients(self, clients):
+        old_clients, self.osc_clients = self.osc_clients, clients
+        for client in old_clients:
+            client.close()
+        logger.info("OSC target: %s:%s", self.cfg["osc_host"], self.cfg["osc_ports"])
+
     def _build_osc_clients(self):
-        host = self.cfg.get("osc_host", "127.0.0.1")
-        ports = self.cfg.get("osc_ports", [9000])
-        if isinstance(ports, int):
-            ports = [ports]
-        self.osc_clients = [SimpleUDPClient(host, int(p)) for p in ports]
-        logger.info(f"OSC target: {host}:{','.join(str(p) for p in ports)}")
+        try:
+            self._replace_osc_clients(self._make_osc_clients(self.cfg))
+        except Exception as exc:
+            logger.error("Unable to configure OSC output: %s", exc)
+
+    def _source_settings_changed(self, new_cfg):
+        source = new_cfg["source"]
+        if source != self.cfg["source"]:
+            return True
+        keys = ()
+        if source == "pulsoid":
+            keys = ("pulsoid_token",)
+        elif source == "osc_input":
+            keys = ("osc_input_host", "osc_input_port", "osc_input_sender",
+                    "osc_input_hr_path", "osc_input_connected_path", "osc_input_extra_paths",
+                    "osc_input_relay", "osc_host", "osc_ports")
+        return any(self.cfg.get(key) != new_cfg.get(key) for key in keys)
 
     def open_settings(self):
         dlg = SettingsDialog(self, self.cfg)
-        if dlg.exec() == QDialog.Accepted:
-            self.cfg = dlg.get_config()
-            save_config(self.cfg)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new_cfg = dlg.get_config()
+        try:
+            clients = self._make_osc_clients(new_cfg)
+        except Exception as exc:
+            QMessageBox.warning(self, "OSC output", f"Unable to configure output: {exc}")
+            return
 
-            self.dark_mode = (self.cfg.get("theme") == "dark")
-            self.apply_theme()
+        source_changed = self._source_settings_changed(new_cfg)
+        was_active = ((self.worker is not None and self.worker.isRunning())
+                      or self.reconnecting or self._reconnect_scheduled)
+        discord_changed = any(new_cfg.get(key) != self.cfg.get(key)
+                              for key in ("discord_rpc_enabled", "discord_application_id"))
+        if source_changed:
+            self._reset_reconnect_state()
+            if not self.stop_worker():
+                for client in clients:
+                    client.close()
+                QMessageBox.warning(self, "Source", "Previous source is still stopping. Please try again.")
+                return
 
-            self._build_osc_clients()
-            self.current_source = self.cfg.get("source", "polar")
+        self.cfg = new_cfg
+        save_config(self.cfg)
+        self.dark_mode = self.cfg.get("theme") == "dark"
+        self.apply_theme()
+        self._replace_osc_clients(clients)
+        self.current_source = self.cfg["source"]
+        if discord_changed:
             self._start_discord_presence()
-
-            self.status_label.setText(f"Status: Settings saved (source: {self.current_source}).")
-            logger.info(f"Settings saved. Source: {self.current_source}")
+        if source_changed:
+            self._last_status_text = "Idle"
+            self.status_label.setText(f"Status: Idle (source: {SOURCE_NAMES[self.current_source]})")
+            self._set_connect_button("Connect", True)
+            if was_active:
+                self.start_worker()
+        self._refresh_tray_state()
+        logger.info("Settings saved. Source: %s", self.current_source)
 
     # ---------------------------
     # Helpers: reconnect cycle
     # ---------------------------
+    def _reset_reconnect_state(self):
+        self._reconnect_generation += 1
+        self.reconnecting = False
+        self._reconnect_scheduled = False
+        self.reconnect_started_at = None
+        self.last_reconnect_attempt_at = None
+
+    def _schedule_reconnect(self, delay_ms, callback):
+        generation = self._reconnect_generation
+        def run_if_current():
+            if (generation == self._reconnect_generation and self.reconnecting
+                    and not self._shutdown_started):
+                callback()
+        QTimer.singleShot(delay_ms, run_if_current)
+
     def _enter_reconnect_cycle(self):
         if not self.reconnect_started_at:
             self.reconnect_started_at = time.time()
@@ -1050,12 +1418,9 @@ class MainWindow(QMainWindow):
         self.connect_btn.setEnabled(enabled)
 
     def _exit_reconnect_cycle_to_idle(self, reason: str):
-        self.reconnecting = False
-        self._reconnect_scheduled = False
-        self.reconnect_started_at = None
-        self.last_hr_time = None
-        self.last_reconnect_attempt_at = None
-
+        self._reset_reconnect_state()
+        self._clear_live_heart_rate()
+        self._last_status_text = f"Idle ({reason})"
         self.status_label.setText(f"Status: Idle ({reason})")
         logger.warning(f"Reconnect cycle ended → Idle ({reason})")
         self._set_connect_button("Connect", True)
@@ -1151,40 +1516,55 @@ class MainWindow(QMainWindow):
     # ---------------------------
     # Worker start/stop
     # ---------------------------
+    def _clear_live_heart_rate(self):
+        self.last_hr_time = None
+        self.last_hr_value = None
+        self.hr_label.setText("Heart Rate: -- bpm")
+        if self.discord_worker is not None:
+            self.discord_worker.clear_heart_rate()
+        self._refresh_tray_state()
+
+    def _is_current_worker_signal(self):
+        sender = self.sender()
+        return not self._shutdown_started and self.worker is not None and sender is self.worker
+
     def stop_worker(self):
         worker = self.worker
         if not worker:
             return True
-
-        # stop() cancels the worker's asyncio task; QThread.quit() is intentionally not used
-        # because these workers override run() and don't run Qt's thread event loop.
+        # All workers implement stop(); asyncio workers cancel their task, while
+        # the UDP worker wakes at most 250 ms later and closes its socket.
         try:
             worker.stop()
             if not worker.wait(5000):
-                logger.error("Worker did not stop within 5 seconds; refusing to start overlapping BLE work.")
+                logger.error("Worker did not stop within 5 seconds; refusing overlapping work.")
                 return False
         except Exception:
             logger.exception("Error while stopping worker.")
             return False
 
         if self.worker is worker:
+            if isinstance(worker, OscInputWorker):
+                self._send_osc_input_connected(False)
             self.worker = None
+            self._clear_live_heart_rate()
         return True
 
     def on_connect_clicked(self):
-        # Give instant feedback before scanner startup; discovery itself may take several seconds.
-        self._set_connect_button("Searching…", False)
-        self.status_label.setText("Status: Searching for source…")
-        QApplication.processEvents()
-
-        self.reconnecting = False
-        self._reconnect_scheduled = False
-        self.reconnect_started_at = None
-        self.last_reconnect_attempt_at = None
-
+        if isinstance(self.worker, OscInputWorker) and self.worker.isRunning():
+            self._reset_reconnect_state()
+            if self.stop_worker():
+                self._last_status_text = "Idle"
+                self.status_label.setText("Status: Idle (OSC listener stopped)")
+                self._set_connect_button("Connect", True)
+                self._refresh_tray_state()
+            return
+        self._reset_reconnect_state()
         self.start_worker()
 
     def start_worker(self):
+        if self._shutdown_started:
+            return
         if self.worker and not self.stop_worker():
             self.status_label.setText("Status: Waiting for previous worker to stop…")
             self._set_connect_button("Connect", True)
@@ -1192,29 +1572,70 @@ class MainWindow(QMainWindow):
 
         src = self.cfg.get("source", "polar")
         self.current_source = src
+        self._clear_live_heart_rate()
+        starting = "Reconnecting…" if self.reconnecting else ("Starting…" if src == "osc_input" else "Searching…")
+        self._set_connect_button(starting, False)
+        self._last_status_text = starting
+        self.status_label.setText(f"Status: {starting}")
 
         if src == "polar":
             self.worker = PolarWorker()
-            self.worker.heart_rate_signal.connect(self.on_hr_update)
-            self.worker.status_signal.connect(self.on_status_update)
             self.worker.device_address_signal.connect(self.on_device_address)
             self.worker.discovery_rssi_signal.connect(self.on_discovery_rssi)
-            logger.info("Starting Polar worker.")
+        elif src == "pulsoid":
+            self.worker = PulsoidWorker(token=self.cfg.get("pulsoid_token", ""))
+        elif src == "osc_input":
+            try:
+                validate_osc_input_config(self.cfg)
+            except ValueError as exc:
+                self._handle_source_status(f"OSC settings error: {exc}")
+                return
+            self.worker = OscInputWorker(self.cfg)
+            self.worker.relay_signal.connect(self.on_osc_relay)
+            self.worker.stream_lost_signal.connect(self.on_osc_stream_lost)
         else:
-            token = self.cfg.get("pulsoid_token", "")
-            self.worker = PulsoidWorker(token=token)
-            self.worker.heart_rate_signal.connect(self.on_hr_update)
-            self.worker.status_signal.connect(self.on_status_update)
-            logger.info("Starting Pulsoid worker.")
+            self._handle_source_status("Source error: unknown data source")
+            return
 
+        self.worker.heart_rate_signal.connect(self.on_hr_update)
+        self.worker.status_signal.connect(self.on_status_update)
+        self.worker.finished.connect(self.on_source_finished)
         self.worker.start()
-        logger.info(f"Worker started (source={src}).")
+        self._refresh_tray_state()
+        logger.info("Worker started (source=%s).", src)
 
+    @Slot()
+    def on_source_finished(self):
+        if not self._is_current_worker_signal() or self.worker is None:
+            return
+        if isinstance(self.worker, OscInputWorker):
+            self._send_osc_input_connected(False)
+        # finished is delivered to the GUI thread; wait for final thread cleanup
+        # before dropping the last Python reference to the QThread.
+        self.worker.wait()
+        self.worker = None
+        self._clear_live_heart_rate()
+        if self.reconnecting:
+            if not self._reconnect_scheduled:
+                self.reconnect()
+            return
+        self._set_connect_button("Connect", True)
+        if self._last_status_text.lower().startswith(("connected.", "listening for osc", "starting source", "searching for", "connecting to")):
+            self._last_status_text = "Idle (source stopped)"
+            self.status_label.setText(f"Status: {self._last_status_text}")
+        self._refresh_tray_state()
+
+    @Slot(str)
     def on_device_address(self, addr: str):
+        if not self._is_current_worker_signal():
+            return
         self.device_address = addr
         logger.info(f"Polar device address: {addr}")
 
+    @Slot(object)
     def on_discovery_rssi(self, rssi):
+        if not self._is_current_worker_signal():
+            return
         self.discovery_rssi = rssi if isinstance(rssi, int) else None
         if self.discovery_rssi is None:
             logger.info("Polar discovery RSSI: n/a")
@@ -1224,14 +1645,15 @@ class MainWindow(QMainWindow):
     # ---------------------------
     # HR updates
     # ---------------------------
+    @Slot(int)
     def on_hr_update(self, bpm: int):
+        if not self._is_current_worker_signal():
+            return
         if self.reconnecting:
-            self.reconnecting = False
-            self._reconnect_scheduled = False
-            self.reconnect_started_at = None
-            self.last_reconnect_attempt_at = None
+            self._reset_reconnect_state()
             logger.info("Reconnected successfully (HR received).")
 
+        first_hr = self.last_hr_time is None
         self.last_hr_time = time.time()
         self.last_hr_value = bpm
 
@@ -1246,6 +1668,8 @@ class MainWindow(QMainWindow):
 
         self.update_live_view()
         self.send_heart_rate_osc(bpm)
+        if first_hr and self.current_source == "osc_input":
+            self._send_osc_input_connected(True)
         if self.discord_worker is not None:
             self.discord_worker.set_heart_rate(bpm, self.current_source)
         self._refresh_tray_state()
@@ -1254,30 +1678,79 @@ class MainWindow(QMainWindow):
     # OSC
     # ---------------------------
     def send_heart_rate_osc(self, heart_rate: int):
-        try:
-            ones_hr = heart_rate % 10
-            tens_hr = (heart_rate // 10) % 10
-            hundreds_hr = (heart_rate // 100) % 10
-
-            for client in self.osc_clients:
+        ones_hr = heart_rate % 10
+        tens_hr = (heart_rate // 10) % 10
+        hundreds_hr = (heart_rate // 100) % 10
+        for client in self.osc_clients:
+            try:
                 client.send_message("/avatar/parameters/hr/ones_hr", ones_hr)
                 client.send_message("/avatar/parameters/hr/tens_hr", tens_hr)
                 client.send_message("/avatar/parameters/hr/hundreds_hr", hundreds_hr)
                 client.send_message("/avatar/parameters/hr/heart_rate", heart_rate)
-        except Exception as e:
-            logger.error(f"Error sending OSC: {e}")
-            print(f"Error sending OSC: {e}")
+            except Exception as exc:
+                logger.error("Error sending OSC: %s", exc)
+
+    @Slot(object)
+    def on_osc_relay(self, packet):
+        if not self._is_current_worker_signal() or not self.cfg.get("osc_input_relay", True):
+            return
+        for client in self.osc_clients:
+            try:
+                client.send(packet)
+            except Exception as exc:
+                logger.error("Error relaying OSC: %s", exc)
+
+    def _send_osc_input_connected(self, connected):
+        if not self.cfg.get("osc_input_relay", True):
+            return
+        path = self.cfg.get("osc_input_connected_path", "")
+        if path:
+            for client in self.osc_clients:
+                try:
+                    client.send_message(path, bool(connected))
+                except Exception as exc:
+                    logger.error("Error sending OSC connection state: %s", exc)
+
+    @Slot(str)
+    def on_osc_stream_lost(self, reason):
+        if not self._is_current_worker_signal():
+            return
+        self._send_osc_input_connected(False)
+        self._clear_live_heart_rate()
+        self._last_status_text = reason
+        self.status_label.setText(f"Status: {reason}")
+        self._set_connect_button("Stop listening", True)
+        self._refresh_tray_state()
+        logger.info("%s", reason)
 
     # ---------------------------
     # Status updates
     # ---------------------------
+    @Slot(str)
     def on_status_update(self, text: str):
+        if not self._is_current_worker_signal():
+            return
+        self._handle_source_status(text)
+
+    def _handle_source_status(self, text: str):
         self.status_label.setText(f"Status: {text}")
         logger.info(f"Status: {text}")
         self._last_status_text = text.splitlines()[0].strip() or "Idle"
         self._refresh_tray_state()
 
         lower = text.lower()
+
+        if self.current_source == "osc_input":
+            if lower.startswith(("listening for osc", "connected.")):
+                self._set_connect_button("Stop listening", True)
+            elif "error" in lower:
+                if isinstance(self.worker, OscInputWorker):
+                    self._send_osc_input_connected(False)
+                self._clear_live_heart_rate()
+                self._set_connect_button("Connect", True)
+                # A listener bind failure is actionable; do not enter a BLE-style reconnect cycle.
+                QMessageBox.warning(self, "OSC Input / Relay", text)
+            return
 
         # Mirror the asynchronous BLE/WebSocket phase on the button itself.
         if lower.startswith("searching for polar"):
@@ -1296,17 +1769,13 @@ class MainWindow(QMainWindow):
                 self._exit_reconnect_cycle_to_idle("reconnect timeout")
                 return
 
-            self.last_hr_time = None
-            if self.discord_worker is not None:
-                self.discord_worker.clear_heart_rate()
-            self._refresh_tray_state()
+            self._clear_live_heart_rate()
             logger.warning("Connection error reported; initiating reconnect.")
             self.reconnect()
             return
 
-        if ("error" in lower or "not found" in lower or "failed" in lower) and not self.reconnecting:
-            if self.discord_worker is not None:
-                self.discord_worker.clear_heart_rate()
+        if ("error" in lower or "not found" in lower or "failed" in lower or "token not set" in lower) and not self.reconnecting:
+            self._clear_live_heart_rate()
             QMessageBox.warning(self, "Source", text)
             self._set_connect_button("Connect", True)
 
@@ -1314,6 +1783,10 @@ class MainWindow(QMainWindow):
     # Watchdog reconnect
     # ---------------------------
     def check_heartbeat_timeout(self):
+        # OSC is a passive listener; the receiver handles silence and resumes
+        # automatically, with no reconnect timer or three-minute cutoff.
+        if self.current_source == "osc_input":
+            return
         # If we're already reconnecting/scheduled, just check timeout cutoff
         if self.reconnecting or self._reconnect_scheduled:
             if self.reconnecting and self._reconnect_time_exceeded():
@@ -1328,8 +1801,7 @@ class MainWindow(QMainWindow):
             self.reconnecting = True
             self._enter_reconnect_cycle()
 
-            self.last_hr_time = None
-            self._refresh_tray_state()
+            self._clear_live_heart_rate()
 
             msg = f"No HR received for {int(elapsed)}s → Reconnecting..."
             self.status_label.setText(f"Status: {msg}")
@@ -1343,6 +1815,8 @@ class MainWindow(QMainWindow):
             self.reconnect()
 
     def reconnect(self):
+        if self._shutdown_started or self.current_source == "osc_input" or not self.reconnecting:
+            return
         if self._reconnect_scheduled:
             return
         if self.reconnecting and self._reconnect_time_exceeded():
@@ -1354,7 +1828,7 @@ class MainWindow(QMainWindow):
             rem = self._remaining_reconnect_cooldown()
             self._reconnect_scheduled = True
             logger.info(f"Reconnect cooldown active; retrying in {rem:.1f}s...")
-            QTimer.singleShot(int(max(rem, 0.5) * 1000), self._restart_connection)
+            self._schedule_reconnect(int(max(rem, 0.5) * 1000), self._restart_connection)
             return
 
         self.last_reconnect_attempt_at = time.time()
@@ -1363,13 +1837,15 @@ class MainWindow(QMainWindow):
         if not self.stop_worker():
             self._reconnect_scheduled = False
             logger.warning("Previous worker is still stopping; reconnect will be retried shortly.")
-            QTimer.singleShot(1000, self.reconnect)
+            self._schedule_reconnect(1000, self.reconnect)
             return
 
         logger.info(f"Attempting reconnect in {self.reconnect_delay_seconds} seconds...")
-        QTimer.singleShot(int(self.reconnect_delay_seconds * 1000), self._restart_connection)
+        self._schedule_reconnect(int(self.reconnect_delay_seconds * 1000), self._restart_connection)
 
     def _restart_connection(self):
+        if self._shutdown_started or not self.reconnecting or self.current_source == "osc_input":
+            return
         self._reconnect_scheduled = False
 
         if self.reconnecting and self._reconnect_time_exceeded():
@@ -1393,6 +1869,8 @@ class MainWindow(QMainWindow):
                 f"Still connected, last HR at {last_hr_ts} ({self.last_hr_value} bpm)"
                 f"{rssi_part}, source={self.current_source}"
             )
+        elif self.worker and self.current_source == "osc_input":
+            logger.info("OSC listener is waiting for incoming heart rate.")
         elif self.worker:
             logger.warning(f"Worker is running, but no heart rate received yet. source={self.current_source}")
 
