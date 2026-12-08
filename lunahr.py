@@ -1997,6 +1997,8 @@ def main():
     log_runtime_versions()
 
     app = QApplication([sys.argv[0], *qt_args])
+    app.setApplicationName("LunaHR")
+    app.setDesktopFileName("lunahr")
     app.setQuitOnLastWindowClosed(False)
 
     # --quit with no running instance should simply succeed without launching a GUI.
