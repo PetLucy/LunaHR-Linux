@@ -329,4 +329,12 @@ class InstanceForwardingTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        # Windows cannot remove the temporary log while its handler is open.
+        # Close the imported application's handlers before deleting its test home.
+        for handler in list(appmod.logger.handlers):
+            appmod.logger.removeHandler(handler)
+            handler.close()
+        TEMP.cleanup()
