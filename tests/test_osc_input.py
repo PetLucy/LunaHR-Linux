@@ -8,10 +8,12 @@ actual python-osc packets, localhost UDP sockets, and Qt's offscreen event loop.
 import importlib.util
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 from pythonosc.osc_bundle_builder import OscBundleBuilder, IMMEDIATELY
@@ -24,6 +26,8 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_SOURCE = HERE / "lunahr-v2.4-osc-input.py"
 if not DEFAULT_SOURCE.exists():
     DEFAULT_SOURCE = HERE / "lunahr.py"
+if not DEFAULT_SOURCE.exists():
+    DEFAULT_SOURCE = HERE.parent / "lunahr.py"
 SOURCE = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else DEFAULT_SOURCE
 TEMP = tempfile.TemporaryDirectory(prefix="lunahr-osc-test-")
 # Isolate configuration and logs from the user's real LunaHR session.
@@ -231,6 +235,97 @@ class OscSocketTests(unittest.TestCase):
                 window.shutdown()
                 window.deleteLater()
                 APP.processEvents()
+
+
+class InstanceForwardingTests(unittest.TestCase):
+    """Exercise the real CLI in separate processes, not just window methods."""
+
+    def test_headless_cli_and_normal_startup(self):
+        with tempfile.TemporaryDirectory(prefix="lunahr-ipc-test-") as home:
+            # Use a unique Qt server name so the tests never contact a real LunaHR.
+            user = "lunahr-test-" + uuid.uuid4().hex[:12]
+            env = dict(os.environ, HOME=home, USERPROFILE=home,
+                       LOGNAME=user, USER=user, USERNAME=user,
+                       QT_QPA_PLATFORM="offscreen")
+            for key in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"):
+                env.pop(key, None)
+            cfg_dir = Path(home) / ".config" / "lunahr"
+            cfg_dir.mkdir(parents=True)
+            import json
+            cfg = dict(appmod.DEFAULT_CONFIG, source="osc_input", osc_input_host="127.0.0.1",
+                       discord_rpc_enabled=False)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as output:
+                output.bind(("127.0.0.1", 0))
+                output.settimeout(0.15)
+                cfg["osc_ports"] = [output.getsockname()[1]]
+                cfg["osc_input_port"] = free_port()
+                (cfg_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+                log_path = Path(home) / ".local" / "share" / "LunaHR" / "logs" / "lunahr.log"
+                def logs():
+                    return log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+
+                # Invalid Qt platform guarantees GUI creation would fail even on Windows.
+                headless = dict(env, QT_QPA_PLATFORM="lunahr-test-no-such-platform")
+                def invoke(*flags, environment=headless):
+                    return subprocess.run([sys.executable, str(SOURCE), *flags], env=environment,
+                                          capture_output=True, text=True, timeout=30)
+
+                result = invoke("--quit")
+                self.assertEqual(result.returncode, 0, result.stderr + logs())
+                self.assertNotIn("LunaHR started.", logs())
+                if sys.platform.startswith("linux"):
+                    no_display = dict(env)
+                    no_display.pop("QT_QPA_PLATFORM", None)
+                    result = invoke("--connect", environment=no_display)
+                    self.assertEqual(result.returncode, 1, result.stderr + logs())
+                    self.assertIn("no graphical display available", result.stderr)
+
+                # A cold start must successfully replace QCoreApplication with QApplication.
+                with tempfile.TemporaryFile() as primary_output:
+                    primary = subprocess.Popen([sys.executable, str(SOURCE)], env=env,
+                                               stdout=primary_output, stderr=subprocess.STDOUT)
+                    try:
+                        self.assertTrue(eventually(lambda: "Single-instance command server listening" in logs()
+                                                   or "Removed stale single-instance socket and listening" in logs()
+                                                   or primary.poll() is not None, timeout=30), logs())
+                        self.assertIsNone(primary.poll(), logs())
+                        for flags in (("--connect", "--minimized"), ("--connect", "--minimized"), ("--show",), ()):
+                            result = invoke(*flags)
+                            self.assertEqual(result.returncode, 0, result.stderr + logs())
+                            self.assertIsNone(primary.poll(), logs())
+                        self.assertTrue(eventually(lambda: "Connect command ignored: OSC receiver is already listening." in logs(),
+                                                   timeout=10), logs())
+                        # Confirm that forwarded --connect activated the existing process's
+                        # OSC pipeline; the secondary never made a second MainWindow.
+                        client = SimpleUDPClient("127.0.0.1", cfg["osc_input_port"])
+                        try:
+                            def receives_hr():
+                                client.send_message(HR, 91)
+                                try:
+                                    data = output.recv(65535)
+                                except socket.timeout:
+                                    return False
+                                return any(x.message.address == "/avatar/parameters/hr/heart_rate"
+                                           and x.message.params == [91] for x in OscPacket(data).messages)
+                            self.assertTrue(eventually(receives_hr, timeout=10), logs())
+                        finally:
+                            client.close()
+                        self.assertEqual(logs().count("LunaHR started."), 1, logs())
+                        self.assertIn("Received commands from secondary LunaHR invocation: ['show']", logs())
+                        result = invoke("--quit")
+                        self.assertEqual(result.returncode, 0, result.stderr + logs())
+                        self.assertEqual(primary.wait(timeout=15), 0, logs())
+                    finally:
+                        if primary.poll() is None:
+                            primary.terminate()
+                            try:
+                                primary.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                primary.kill()
+                                primary.wait(timeout=5)
+                        if primary.returncode != 0:
+                            primary_output.seek(0)
+                            print(primary_output.read().decode(errors="replace"), file=sys.stderr)
 
 
 if __name__ == "__main__":

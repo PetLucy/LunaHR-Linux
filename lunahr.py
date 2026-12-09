@@ -68,7 +68,7 @@ from PySide6.QtWidgets import (
     QDialog, QFormLayout, QLineEdit, QComboBox, QDialogButtonBox,
     QSystemTrayIcon, QMenu, QCheckBox, QSpinBox
 )
-from PySide6.QtCore import QThread, Signal, Slot, Qt, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QThread, Signal, Slot, Qt, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QDesktopServices, QIcon, QAction
 
@@ -1937,24 +1937,40 @@ def instance_server_name():
 
 
 def forward_to_existing_instance(commands) -> bool:
-    socket = QLocalSocket()
-    socket.connectToServer(instance_server_name())
-    if not socket.waitForConnected(250):
-        return False
+    # Blocking local IPC works with QCoreApplication; no display or GUI is needed.
+    client = QLocalSocket()
+    try:
+        client.connectToServer(instance_server_name())
+        if (client.state() != QLocalSocket.LocalSocketState.ConnectedState
+                and not client.waitForConnected(250)):
+            # Only an absent/stale endpoint means it is safe to try starting a GUI.
+            if client.error() in (QLocalSocket.LocalSocketError.ServerNotFoundError,
+                                  QLocalSocket.LocalSocketError.ConnectionRefusedError):
+                return False
+            raise RuntimeError(f"Could not contact LunaHR: {client.errorString()}")
 
-    payload = json.dumps({"commands": commands or ["show"]}).encode("utf-8") + b"\n"
-    socket.write(payload)
-    socket.flush()
-    socket.waitForBytesWritten(1000)
-    socket.disconnectFromServer()
-    logger.info("Forwarded commands to existing LunaHR instance: %s", commands or ["show"])
-    return True
+        payload = json.dumps({"commands": commands or ["show"]}).encode("utf-8") + b"\n"
+        if client.write(payload) != len(payload):
+            raise RuntimeError(f"Could not write LunaHR commands: {client.errorString()}")
+        client.flush()
+        deadline = time.monotonic() + 1.0
+        while client.bytesToWrite() > 0:
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0 or not client.waitForBytesWritten(remaining):
+                if client.bytesToWrite() > 0:
+                    raise RuntimeError(f"Could not send LunaHR commands: {client.errorString()}")
+        client.disconnectFromServer()
+        logger.info("Forwarded commands to existing LunaHR instance: %s", commands or ["show"])
+        return True
+    finally:
+        client.close()
 
 
 class InstanceCommandServer(QLocalServer):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        self.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         self.newConnection.connect(self._on_new_connection)
 
     def start(self):
@@ -1971,23 +1987,33 @@ class InstanceCommandServer(QLocalServer):
 
     def _on_new_connection(self):
         while self.hasPendingConnections():
-            socket = self.nextPendingConnection()
-            socket.readyRead.connect(lambda s=socket: self._read_commands(s))
-            if socket.bytesAvailable():
-                self._read_commands(socket)
+            client = self.nextPendingConnection()
+            client.readyRead.connect(lambda s=client: self._read_commands(s))
+            client.disconnected.connect(client.deleteLater)
+            if client.bytesAvailable():
+                self._read_commands(client)
+            if client.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+                client.deleteLater()
 
-    def _read_commands(self, socket):
-        raw = bytes(socket.readAll()).decode("utf-8", errors="replace").strip()
-        if not raw:
-            return
-        try:
-            payload = json.loads(raw)
-            commands = payload.get("commands", [])
-        except Exception:
-            logger.warning("Ignoring malformed single-instance command payload: %r", raw)
-            return
-        logger.info("Received commands from secondary LunaHR invocation: %s", commands)
-        self.window.apply_commands(commands)
+    def _read_commands(self, client):
+        # QLocalSocket is a stream: a readyRead signal may contain only part of
+        # a JSON message. The sender already uses newline-delimited frames.
+        while client.canReadLine():
+            raw = bytes(client.readLine()).decode("utf-8", errors="replace").strip()
+            try:
+                payload = json.loads(raw)
+                commands = payload["commands"]
+                if not isinstance(commands, list) or not all(
+                    isinstance(c, str) and c in ("connect", "minimized", "show", "quit") for c in commands
+                ):
+                    raise ValueError("invalid command list")
+            except (ValueError, KeyError, TypeError):
+                logger.warning("Ignoring malformed single-instance command payload: %r", raw)
+                continue
+            logger.info("Received commands from secondary LunaHR invocation: %s", commands)
+            self.window.apply_commands(commands)
+            if "quit" in commands:
+                return
 
 
 def main():
@@ -1996,20 +2022,42 @@ def main():
     commands = command_sequence(raw_argv)
     log_runtime_versions()
 
+    # Secondary invocations are command clients, not graphical applications.
+    # QCoreApplication supplies Qt's local-socket infrastructure without loading
+    # a platform plugin. Destroy it before creating the real QApplication.
+    core_app = QCoreApplication([sys.argv[0]])
+    try:
+        if forward_to_existing_instance(commands):
+            return 0
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        print(f"LunaHR: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        core_app.shutdown()
+
+    # A quit request never needs to start a new GUI.
+    if args.quit:
+        logger.info("--quit requested but LunaHR is not running; nothing to do.")
+        return 0
+
+    # Starting the first instance still requires a desktop session on Linux.
+    # Preserve explicitly selected non-desktop platforms (e.g. CI's offscreen).
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        explicit_platform_arg = any(arg == "-platform" or arg.startswith("-platform=") for arg in qt_args)
+        platforms = os.environ.get("QT_QPA_PLATFORM", "").split(";")
+        desktop_platforms = {"", "xcb", "wayland", "wayland-egl", "wayland-brcm"}
+        if not explicit_platform_arg and all(p.split(":", 1)[0].strip().lower() in desktop_platforms for p in platforms):
+            message = ("No running LunaHR instance and no graphical display available. "
+                       "Launch LunaHR from your desktop session or import its display environment into the service.")
+            logger.error(message)
+            print(f"LunaHR: {message}", file=sys.stderr)
+            return 1
+
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("LunaHR")
     app.setDesktopFileName("lunahr")
     app.setQuitOnLastWindowClosed(False)
-
-    # --quit with no running instance should simply succeed without launching a GUI.
-    if args.quit and not commands[:-1]:
-        if forward_to_existing_instance(commands):
-            return 0
-        logger.info("--quit requested but LunaHR is not running; nothing to do.")
-        return 0
-
-    if forward_to_existing_instance(commands):
-        return 0
 
     win = MainWindow()
     app.aboutToQuit.connect(win.shutdown)
