@@ -1,8 +1,14 @@
-# LunaHR - Heart Rate To VRChat Through OSC
+# LunaHR — Heart Rate to VRChat & Discord
 
 <img src="lunahr.png" width="200" height="200" />
 
-LunaHR is a heart-rate monitoring application for VRChat that sends live BPM data to your avatar through OSC (Open Sound Control). Originally created as a Linux port of [ImLunaUwU](https://github.com/ImLunaUwU)'s [LunaHR](https://github.com/ImLunaUwU/LunaHR), this fork has since expanded to support additional heart-rate sources, Discord Rich Presence, and desktop automation while remaining compatible with the original LunaHR avatar assets.
+LunaHR is a free, cross-platform desktop application for **Linux and Windows** that brings live heart-rate data into VRChat through OSC (Open Sound Control) and optionally shares it through Discord Rich Presence.
+
+Connect directly to a Polar H10, stream from Pulsoid, or receive OSC data from another application such as HeartOSC. LunaHR provides a live BPM display, a heart-rate graph, and configurable output to VRChat, all in one application.
+
+Originally started as a Linux port of [ImLunaUwU](https://github.com/ImLunaUwU)'s [LunaHR](https://github.com/ImLunaUwU/LunaHR), this project has evolved into a cross-platform fork with additional input sources, desktop automation, Discord integration, and automated builds and tests. It remains compatible with the original LunaHR avatar assets.
+
+**[Download LunaHR for Linux or Windows](https://github.com/PetLucy/LunaHR-Linux/releases/latest)**
 
 [Consider supporting the original creator LunaUwU on Ko-Fi :3](https://ko-fi.com/imlunauwu)
 
@@ -20,11 +26,18 @@ LunaHR is a heart-rate monitoring application for VRChat that sends live BPM dat
 - System tray support with active and inactive streaming icons.
 - Single-instance operation and command-line controls for automatic startup alongside VR software.
 - Configurable OSC destination host and multiple output ports.
-- Linux support through the AUR and AppImage, with experimental Windows builds.
+- Linux and Windows support, with native Arch Linux packaging, a Linux AppImage, and a standalone Windows executable.
+- Display-independent command forwarding to an already-running instance.
 
 ## Installation
 
 Download builds and Unity avatar assets from the [Releases page](https://github.com/PetLucy/LunaHR-Linux/releases).
+
+| Platform | Installation |
+| --- | --- |
+| Arch Linux | `yay -S lunahr` |
+| Other Linux distributions (x86_64) | `lunahr.AppImage` |
+| Windows (x64) | `LunaHR.exe` |
 
 ### Arch Linux
 
@@ -47,11 +60,14 @@ yay -S lunahr
    ./lunahr.AppImage
    ```
 
-### Windows (experimental)
+### Windows
 
-Download `LunaHR.exe` from the Releases page when available, then run it. Windows builds are standalone executables and do not require a separate Python installation.
+1. Download `LunaHR.exe` from the Releases page.
+2. Run the executable and configure your preferred heart-rate source in Settings.
 
-Windows support is currently experimental. Please report issues, particularly with Bluetooth devices. The executable is unsigned, so Windows may display an unknown-publisher or SmartScreen warning.
+The Windows build is a standalone executable and does not require a separate Python installation. It is currently unsigned, so Windows may display an unknown-publisher or SmartScreen warning.
+
+**Compatibility:** OSC Input / Relay has been successfully tested on Windows with HeartOSC and a Garmin watch. Automated regression tests pass on both Linux and Windows. Direct Polar H10 Bluetooth connectivity and Pulsoid have not yet been independently verified on Windows; please report any issues you encounter.
 
 ## Usage
 
@@ -61,7 +77,7 @@ Enable OSC in VRChat before using an avatar's heart-rate display. LunaHR sends O
 
 #### Polar H10
 
-1. Select **Polar H10** in LunaHR's Settings.
+1. Select **Polar H10 (BLE)** in LunaHR's Settings.
 2. Make sure Bluetooth is enabled and that you are wearing your Polar H10. Slightly wet the electrodes on the strap for best results.
 3. Press **Connect**. LunaHR discovers and connects to the monitor directly; manual pairing is not normally required on Linux.
 
@@ -122,7 +138,7 @@ If the sender disconnects or stops providing heart-rate data for 15 seconds, Lun
 
 Enable **Share current heart rate on Discord** in Settings to display your current BPM and active source on your Discord profile while streaming. The official LunaHR Application ID is included by default, so you do not need to create a Discord developer application.
 
-The first heart-rate reading triggers a presence update; subsequent updates are limited to approximately 15-second intervals. Discord's desktop client must be running with activity sharing enabled. Presence is cleared when the stream stops. You can disable the feature at any time in LunaHR's Settings if you do not want to share your heart rate.
+Rich Presence is enabled by default. The first heart-rate reading triggers a presence update; subsequent updates are limited to approximately 15-second intervals. Discord's desktop client must be running with activity sharing enabled. Presence is cleared when the stream stops. You can disable the feature at any time in LunaHR's Settings if you do not want to share your heart rate.
 
 #### System tray and command-line options
 
@@ -142,9 +158,15 @@ For example, to start LunaHR automatically alongside VR software:
 lunahr --connect --minimized
 ```
 
-For AppImage users, use `./lunahr.AppImage` instead of `lunahr`. On Windows, use `LunaHR.exe`.
+For AppImage users, use `./lunahr.AppImage` instead of `lunahr`. On Windows, run the equivalent command in PowerShell from the executable's directory:
+
+```powershell
+.\LunaHR.exe --connect --minimized
+```
 
 LunaHR uses single-instance command forwarding: if it is already running, a new invocation sends its commands to the active instance instead of launching a second window. Running without flags shows the existing window. Repeated `--connect` commands do not interrupt an active connection or OSC listener. Visibility flags can be combined, with the last visibility flag taking precedence.
+
+Commands can also be forwarded to an already-running LunaHR instance from a non-graphical environment, such as a systemd user service or SSH session on Linux. Starting a new graphical instance still requires access to a desktop session. On Linux, make sure your automation launcher inherits the graphical session environment when starting LunaHR for the first time.
 
 ### Avatar
 The needed prefabs are in the Unity packages available on the [Releases page](https://github.com/PetLucy/LunaHR-Linux/releases). Avatar setup is as simple as any other VRCFury asset, and you should be able to drag and drop them onto your avatar.
@@ -197,15 +219,15 @@ Run the automated regression tests from the repository root:
 python tests/test_osc_input.py lunahr.py
 ```
 
-The tests cover OSC packet validation, relay filtering, feedback-loop prevention, UDP listener lifecycle, GUI integration, and repeated connection requests. They do not require a physical heart-rate monitor or a running VRChat or Discord client.
+The 11 regression tests cover OSC packet validation, relay filtering, feedback-loop prevention, UDP listener lifecycle, GUI integration, repeated connection requests, and headless single-instance command forwarding. They do not require a physical heart-rate monitor or a running VRChat or Discord client.
 
 GitHub Actions runs the regression tests before packaging the Linux AppImage and Windows executable. Tagged releases and manual workflow runs can produce downloadable build artifacts.
 
-## Credits and info
-HEAVILY inspired by the (now inactive) project here: https://github.com/200Tigersbloxed/HRtoVRChat_OSC/
+## Credits and license
 
-This project does NOT use the same parameters as the one by 200Tigersbloxed. It does use less though.
-This is both because they're not meant to be the same, nor compatible, and also because everything in that project is outdated and the Unity files doesn't really work properly anymore.
-*Feel free to use this as a (semi-)direct replacement.*
+- [ImLunaUwU](https://github.com/ImLunaUwU) — creator of the original [LunaHR](https://github.com/ImLunaUwU/LunaHR) project and the Unity prefabs distributed with this release.
+- [PetLucy](https://github.com/PetLucy) — development and maintenance of this cross-platform fork.
+- [HRtoVRChat_OSC by 200Tigersbloxed](https://github.com/200Tigersbloxed/HRtoVRChat_OSC/) — an earlier project that heavily inspired LunaHR. Its OSC parameters and Unity assets are not directly compatible with LunaHR.
+- [RED_SIM](https://www.patreon.com/red_sim) — creator of the [Simple Counter Shader](https://www.patreon.com/posts/simple-counter-62864361) used by the PC-only prefab.
 
-PC only prefab uses the [Simple Counter Shader](https://www.patreon.com/posts/simple-counter-62864361) from [RED_SIM](https://www.patreon.com/red_sim).
+See [LICENSE](LICENSE) for the project's license terms.
